@@ -6,6 +6,7 @@ package networkpolicy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
+	resourcesv1alpha1 "github.com/gardener/gardener/pkg/apis/resources/v1alpha1"
 	corednsconstants "github.com/gardener/gardener/pkg/component/networking/coredns/constants"
 	nodelocaldnsconstants "github.com/gardener/gardener/pkg/component/networking/nodelocaldns/constants"
 	"github.com/gardener/gardener/pkg/controller/networkpolicy/helper"
@@ -36,9 +38,12 @@ import (
 	"github.com/gardener/gardener/pkg/controllerutils"
 	"github.com/gardener/gardener/pkg/extensions"
 	"github.com/gardener/gardener/pkg/utils"
-	kubernetesutils "github.com/gardener/gardener/pkg/utils/kubernetes"
 	netutils "github.com/gardener/gardener/pkg/utils/net"
 )
+
+// networkPolicyNamePrefix is the prefix of all NetworkPolicies managed by this reconciler. It distinguishes them from
+// user-created NetworkPolicies.
+const networkPolicyNamePrefix = "gardener.cloud--"
 
 // Reconciler implements the reconcile.Reconcile interface for namespace reconciliation.
 type Reconciler struct {
@@ -114,27 +119,104 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		networkPolicyLogger := log.WithValues("networkPolicy", client.ObjectKeyFromObject(networkPolicy))
 
 		if !labelsMatchAnySelector(namespace.Labels, policyConfig.namespaceSelectors) {
-			networkPolicyLogger.Info("Deleting NetworkPolicy")
-			if err := kubernetesutils.DeleteObject(ctx, r.RuntimeClient, networkPolicy); err != nil {
+			if err := r.RuntimeClient.Get(ctx, client.ObjectKeyFromObject(networkPolicy), networkPolicy); client.IgnoreNotFound(err) != nil {
+				return reconcile.Result{}, fmt.Errorf("failed to get NetworkPolicy %s: %w", client.ObjectKeyFromObject(networkPolicy), err)
+			}
+			if isManagedByManagedResource(networkPolicy) {
+				networkPolicyLogger.V(1).Info("Skip deleting NetworkPolicy because it is managed by a ManagedResource")
+				continue
+			}
+			if err := r.deleteNetworkPolicy(ctx, networkPolicyLogger, networkPolicy); err != nil {
 				return reconcile.Result{}, fmt.Errorf("failed to delete NetworkPolicy %s: %w", client.ObjectKeyFromObject(networkPolicy), err)
 			}
-
 			continue
 		}
 
 		networkPolicyLogger.V(1).Info("Reconciling NetworkPolicy")
-		if err := policyConfig.reconcileFunc(ctx, log, networkPolicy); err != nil {
+		applied, err := policyConfig.reconcileFunc(ctx, log, networkPolicy)
+		if err != nil {
 			return reconcile.Result{}, fmt.Errorf("failed to reconcile NetworkPolicy %s: %w", client.ObjectKeyFromObject(networkPolicy), err)
 		}
+		// The legacy NetworkPolicy is only removed once its replacement holds the desired state, so that the namespace is
+		// never left unprotected.
+		if !applied {
+			continue
+		}
 		networkPolicyLogger.Info("Successfully reconciled NetworkPolicy")
+
+		if err := r.deleteLegacyNetworkPolicy(ctx, networkPolicyLogger, networkPolicy); err != nil {
+			return reconcile.Result{}, err
+		}
 	}
 
 	return reconcile.Result{}, nil
 }
 
-func (r *Reconciler) reconcileNetworkPolicy(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy, mutateFunc func(*networkingv1.NetworkPolicy)) error {
+// deleteLegacyNetworkPolicy deletes the NetworkPolicy that a previous Gardener version created under the unprefixed name.
+// It is only deleted if it is an exact copy of the given, already applied replacement (same spec and description) and
+// has no owner, i.e., deleting it does not change which traffic is allowed. Any other NetworkPolicy is kept since it
+// cannot be proven to be created by Gardener.
+// TODO(seshachalam-yv): Remove this function and its call site after Gardener v1.157 has been released.
+func (r *Reconciler) deleteLegacyNetworkPolicy(ctx context.Context, log logr.Logger, replacement *networkingv1.NetworkPolicy) error {
+	key := client.ObjectKey{Namespace: replacement.Namespace, Name: strings.TrimPrefix(replacement.Name, networkPolicyNamePrefix)}
+
+	legacyNetworkPolicy := &networkingv1.NetworkPolicy{}
+	if err := r.RuntimeClient.Get(ctx, key, legacyNetworkPolicy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get legacy NetworkPolicy %s: %w", key, err)
+	}
+
+	if isManagedByManagedResource(legacyNetworkPolicy) ||
+		len(legacyNetworkPolicy.OwnerReferences) > 0 ||
+		legacyNetworkPolicy.Annotations[v1beta1constants.GardenerDescription] != replacement.Annotations[v1beta1constants.GardenerDescription] ||
+		!apiequality.Semantic.DeepEqual(legacyNetworkPolicy.Spec, replacement.Spec) {
+		log.V(1).Info("Keeping legacy NetworkPolicy because it is not an exact copy of its replacement", "legacyNetworkPolicy", key)
+		return nil
+	}
+
+	if err := r.deleteNetworkPolicy(ctx, log.WithValues("legacyNetworkPolicy", key), legacyNetworkPolicy); err != nil {
+		return fmt.Errorf("failed to delete legacy NetworkPolicy %s: %w", key, err)
+	}
+	return nil
+}
+
+// deleteNetworkPolicy deletes the given NetworkPolicy if it exists. The resourceVersion precondition prevents deleting a
+// NetworkPolicy that was changed after it was read, e.g., one that was meanwhile taken over by a ManagedResource.
+func (r *Reconciler) deleteNetworkPolicy(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) error {
+	if networkPolicy.ResourceVersion == "" {
+		return nil
+	}
+
+	log.Info("Deleting NetworkPolicy")
+	return client.IgnoreNotFound(r.RuntimeClient.Delete(ctx, networkPolicy, client.Preconditions{ResourceVersion: &networkPolicy.ResourceVersion}))
+}
+
+// isManagedByManagedResource returns true if the NetworkPolicy is deployed via a ManagedResource, e.g., the shoot system
+// NetworkPolicies in the kube-system namespace when the seed is a shoot cluster at the same time. Such NetworkPolicies
+// are owned by gardener-resource-manager and must not be touched by this reconciler.
+func isManagedByManagedResource(networkPolicy *networkingv1.NetworkPolicy) bool {
+	_, ok := networkPolicy.Annotations[resourcesv1alpha1.OriginAnnotation]
+	return ok
+}
+
+var errManagedByManagedResource = errors.New("NetworkPolicy is managed by a ManagedResource")
+
+// reconcileNetworkPolicy creates or updates the NetworkPolicy. It returns true if the NetworkPolicy holds the desired
+// state afterwards, and false if it was skipped because it is managed by a ManagedResource or is being deleted.
+func (r *Reconciler) reconcileNetworkPolicy(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy, mutateFunc func(*networkingv1.NetworkPolicy)) (bool, error) {
 	if err := r.RuntimeClient.Get(ctx, client.ObjectKeyFromObject(networkPolicy), networkPolicy); client.IgnoreNotFound(err) != nil {
-		return err
+		return false, err
+	}
+
+	if isManagedByManagedResource(networkPolicy) {
+		log.V(1).Info("Skip NetworkPolicy reconciliation because it is managed by a ManagedResource", "networkPolicy", client.ObjectKeyFromObject(networkPolicy))
+		return false, nil
+	}
+	if networkPolicy.DeletionTimestamp != nil {
+		log.V(1).Info("Skip NetworkPolicy reconciliation because it is being deleted", "networkPolicy", client.ObjectKeyFromObject(networkPolicy))
+		return false, nil
 	}
 
 	// avoid duplicative NetworkPolicy updates
@@ -142,28 +224,38 @@ func (r *Reconciler) reconcileNetworkPolicy(ctx context.Context, log logr.Logger
 	mutateFunc(networkPolicyCopy)
 	if apiequality.Semantic.DeepEqual(networkPolicy, networkPolicyCopy) {
 		log.V(1).Info("Skip NetworkPolicy reconciliation because it already is up-to-date")
-		return nil
+		return true, nil
 	}
 
 	log.Info("Reconciling NetworkPolicy", "networkPolicy", client.ObjectKeyFromObject(networkPolicy))
 
-	_, err := controllerutils.GetAndCreateOrMergePatch(ctx, r.RuntimeClient, networkPolicy, func() error {
+	// The ownership is checked again on the object read for the write, and the optimistic lock rejects the patch if the
+	// NetworkPolicy was taken over by a ManagedResource in the meantime.
+	if _, err := controllerutils.GetAndCreateOrMergePatch(ctx, r.RuntimeClient, networkPolicy, func() error {
+		if isManagedByManagedResource(networkPolicy) {
+			return errManagedByManagedResource
+		}
 		mutateFunc(networkPolicy)
 		return nil
-	})
-	return err
+	}, controllerutils.MergeFromOption{MergeFromOption: client.MergeFromWithOptimisticLock{}}); err != nil {
+		if errors.Is(err, errManagedByManagedResource) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 type networkPolicyConfig struct {
 	name               string
-	reconcileFunc      func(context.Context, logr.Logger, *networkingv1.NetworkPolicy) error
+	reconcileFunc      func(context.Context, logr.Logger, *networkingv1.NetworkPolicy) (bool, error)
 	namespaceSelectors []labels.Selector
 }
 
 func (r *Reconciler) networkPolicyConfigs() []networkPolicyConfig {
 	configs := []networkPolicyConfig{
 		{
-			name:          "deny-all",
+			name:          networkPolicyNamePrefix + "deny-all",
 			reconcileFunc: r.reconcileNetworkPolicyDenyAll,
 			namespaceSelectors: append([]labels.Selector{
 				labels.SelectorFromSet(labels.Set{corev1.LabelMetadataName: v1beta1constants.GardenNamespace}),
@@ -175,8 +267,8 @@ func (r *Reconciler) networkPolicyConfigs() []networkPolicyConfig {
 			}, r.additionalNamespaceLabelSelectors...),
 		},
 		{
-			name: "allow-to-runtime-apiserver",
-			reconcileFunc: func(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) error {
+			name: networkPolicyNamePrefix + "allow-to-runtime-apiserver",
+			reconcileFunc: func(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) (bool, error) {
 				return r.reconcileNetworkPolicyAllowToAPIServer(ctx, log, networkPolicy, v1beta1constants.LabelNetworkPolicyToRuntimeAPIServer)
 			},
 			namespaceSelectors: append([]labels.Selector{
@@ -188,7 +280,7 @@ func (r *Reconciler) networkPolicyConfigs() []networkPolicyConfig {
 			}, r.additionalNamespaceLabelSelectors...),
 		},
 		{
-			name:          "allow-to-public-networks",
+			name:          networkPolicyNamePrefix + "allow-to-public-networks",
 			reconcileFunc: r.reconcileNetworkPolicyAllowToPublicNetworks,
 			namespaceSelectors: append([]labels.Selector{
 				labels.SelectorFromSet(labels.Set{corev1.LabelMetadataName: v1beta1constants.GardenNamespace}),
@@ -197,7 +289,7 @@ func (r *Reconciler) networkPolicyConfigs() []networkPolicyConfig {
 			}, r.additionalNamespaceLabelSelectors...),
 		},
 		{
-			name:          "allow-to-private-networks",
+			name:          networkPolicyNamePrefix + "allow-to-private-networks",
 			reconcileFunc: r.reconcileNetworkPolicyAllowToPrivateNetworks,
 			namespaceSelectors: append([]labels.Selector{
 				labels.SelectorFromSet(labels.Set{corev1.LabelMetadataName: v1beta1constants.GardenNamespace}),
@@ -206,7 +298,7 @@ func (r *Reconciler) networkPolicyConfigs() []networkPolicyConfig {
 			}, r.additionalNamespaceLabelSelectors...),
 		},
 		{
-			name:          "allow-to-blocked-cidrs",
+			name:          networkPolicyNamePrefix + "allow-to-blocked-cidrs",
 			reconcileFunc: r.reconcileNetworkPolicyAllowToBlockedCIDRs,
 			namespaceSelectors: append([]labels.Selector{
 				labels.SelectorFromSet(labels.Set{corev1.LabelMetadataName: v1beta1constants.GardenNamespace}),
@@ -215,7 +307,7 @@ func (r *Reconciler) networkPolicyConfigs() []networkPolicyConfig {
 			}, r.additionalNamespaceLabelSelectors...),
 		},
 		{
-			name:          "allow-to-dns",
+			name:          networkPolicyNamePrefix + "allow-to-dns",
 			reconcileFunc: r.reconcileNetworkPolicyAllowToDNS,
 			namespaceSelectors: append([]labels.Selector{
 				labels.SelectorFromSet(labels.Set{corev1.LabelMetadataName: v1beta1constants.GardenNamespace}),
@@ -240,7 +332,7 @@ func labelsMatchAnySelector(labelsToCheck map[string]string, selectors []labels.
 	return false
 }
 
-func (r *Reconciler) reconcileNetworkPolicyDenyAll(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) error {
+func (r *Reconciler) reconcileNetworkPolicyDenyAll(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) (bool, error) {
 	return r.reconcileNetworkPolicy(ctx, log, networkPolicy, func(policy *networkingv1.NetworkPolicy) {
 		metav1.SetMetaDataAnnotation(&policy.ObjectMeta, v1beta1constants.GardenerDescription, "Disables all ingress "+
 			"and egress traffic into/from this namespace.")
@@ -252,22 +344,22 @@ func (r *Reconciler) reconcileNetworkPolicyDenyAll(ctx context.Context, log logr
 	})
 }
 
-func (r *Reconciler) reconcileNetworkPolicyAllowToAPIServer(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy, labelKey string) error {
+func (r *Reconciler) reconcileNetworkPolicyAllowToAPIServer(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy, labelKey string) (bool, error) {
 	kubernetesEndpoints := &corev1.Endpoints{}
 	if err := r.RuntimeClient.Get(ctx, client.ObjectKey{Name: "kubernetes", Namespace: corev1.NamespaceDefault}, kubernetesEndpoints); err != nil {
-		return err
+		return false, err
 	}
 
 	if !r.Resolver.HasSynced() {
-		log.Info("Resolver has not synced yet - skipping update of NetworkPolicy", "networkPolicyName", "allow-to-runtime-apiserver")
+		log.Info("Resolver has not synced yet - skipping update of NetworkPolicy", "networkPolicyName", networkPolicy.Name)
 		// The resolver triggers an event after it has been synced, which starts a new reconciliation.
 		// No need to raise an error here.
-		return nil
+		return false, nil
 	}
 
 	egressRules, err := helper.GetEgressRules(append(kubernetesEndpoints.Subsets, r.Resolver.Subset()...)...)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	return r.reconcileNetworkPolicy(ctx, log, networkPolicy, func(policy *networkingv1.NetworkPolicy) {
@@ -285,13 +377,13 @@ func (r *Reconciler) reconcileNetworkPolicyAllowToAPIServer(ctx context.Context,
 	})
 }
 
-func (r *Reconciler) reconcileNetworkPolicyAllowToPublicNetworks(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) error {
+func (r *Reconciler) reconcileNetworkPolicyAllowToPublicNetworks(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) (bool, error) {
 	peersV4, err := networkPolicyPeersWithExceptions([]string{"0.0.0.0/0"}, append(
 		netutils.ToCIDRStrings(AllPrivateNetworkBlocksV4()...),
 		r.RuntimeNetworks.BlockCIDRs...,
 	)...)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	peersV6, err := networkPolicyPeersWithExceptions([]string{"::/0"}, append(
@@ -303,7 +395,7 @@ func (r *Reconciler) reconcileNetworkPolicyAllowToPublicNetworks(ctx context.Con
 		r.RuntimeNetworks.getBlockedNetworkPeers(gardencorev1beta1.IPFamilyIPv6)...,
 	)...)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	return r.reconcileNetworkPolicy(ctx, log, networkPolicy, func(policy *networkingv1.NetworkPolicy) {
@@ -324,7 +416,7 @@ func (r *Reconciler) reconcileNetworkPolicyAllowToPublicNetworks(ctx context.Con
 	})
 }
 
-func (r *Reconciler) reconcileNetworkPolicyAllowToBlockedCIDRs(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) error {
+func (r *Reconciler) reconcileNetworkPolicyAllowToBlockedCIDRs(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) (bool, error) {
 	return r.reconcileNetworkPolicy(ctx, log, networkPolicy, func(policy *networkingv1.NetworkPolicy) {
 		metav1.SetMetaDataAnnotation(&policy.ObjectMeta, v1beta1constants.GardenerDescription, fmt.Sprintf("Allows "+
 			"egress from pods labeled with '%s=%s' to explicitly blocked addresses configured by human operators.",
@@ -349,19 +441,19 @@ func (r *Reconciler) reconcileNetworkPolicyAllowToBlockedCIDRs(ctx context.Conte
 	})
 }
 
-func (r *Reconciler) reconcileNetworkPolicyAllowToPrivateNetworks(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) error {
+func (r *Reconciler) reconcileNetworkPolicyAllowToPrivateNetworks(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) (bool, error) {
 	blockedNetworkPeersV4 := r.RuntimeNetworks.getBlockedNetworkPeers(gardencorev1beta1.IPFamilyIPv4)
 	blockedNetworkPeersV6 := r.RuntimeNetworks.getBlockedNetworkPeers(gardencorev1beta1.IPFamilyIPv6)
 
 	if strings.HasPrefix(networkPolicy.Namespace, v1beta1constants.TechnicalIDPrefix) {
 		cluster := &extensionsv1alpha1.Cluster{}
 		if err := r.RuntimeClient.Get(ctx, client.ObjectKey{Name: networkPolicy.Namespace}, cluster); err != nil {
-			return err
+			return false, err
 		}
 
 		shoot, err := extensions.ShootFromCluster(cluster)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		if shoot.Spec.Networking != nil {
@@ -394,12 +486,12 @@ func (r *Reconciler) reconcileNetworkPolicyAllowToPrivateNetworks(ctx context.Co
 
 	privateNetworkPeersV4, err := toNetworkPolicyPeersWithExceptions(AllPrivateNetworkBlocksV4(), blockedNetworkPeersV4...)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	privateNetworkPeersV6, err := toNetworkPolicyPeersWithExceptions(AllPrivateNetworkBlocksV6(), blockedNetworkPeersV6...)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	return r.reconcileNetworkPolicy(ctx, log, networkPolicy, func(policy *networkingv1.NetworkPolicy) {
@@ -420,25 +512,25 @@ func (r *Reconciler) reconcileNetworkPolicyAllowToPrivateNetworks(ctx context.Co
 	})
 }
 
-func (r *Reconciler) reconcileNetworkPolicyAllowToDNS(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) error {
+func (r *Reconciler) reconcileNetworkPolicyAllowToDNS(ctx context.Context, log logr.Logger, networkPolicy *networkingv1.NetworkPolicy) (bool, error) {
 	if len(r.RuntimeNetworks.Services) == 0 {
-		return fmt.Errorf("no service range configured")
+		return false, fmt.Errorf("no service range configured")
 	}
 
 	var dnsServerAddressCIDRs []string
 	for _, s := range r.RuntimeNetworks.Services {
 		_, runtimeServiceCIDR, err := net.ParseCIDR(s)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		runtimeDNSServerAddress, err := utils.ComputeOffsetIP(runtimeServiceCIDR, 10)
 		if err != nil {
-			return fmt.Errorf("cannot calculate CoreDNS ClusterIP: %w", err)
+			return false, fmt.Errorf("cannot calculate CoreDNS ClusterIP: %w", err)
 		}
 		runtimeDNSServerAddressBitLen, err := netutils.GetBitLen(runtimeDNSServerAddress.String())
 		if err != nil {
-			return fmt.Errorf("cannot get bit len: %w", err)
+			return false, fmt.Errorf("cannot get bit len: %w", err)
 		}
 
 		dnsServerAddressCIDRs = append(dnsServerAddressCIDRs, fmt.Sprintf("%s/%d", runtimeDNSServerAddress, runtimeDNSServerAddressBitLen))

@@ -54,21 +54,26 @@ var _ = Describe("Add", func() {
 			networkPolicy = &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes"}}
 		})
 
-		It("should return true because the NetworkPolicy has name 'allow-to-runtime-apiserver'", func() {
-			networkPolicy.Name = "allow-to-runtime-apiserver"
+		It("should return true because the NetworkPolicy has name 'gardener.cloud--allow-to-runtime-apiserver'", func() {
+			networkPolicy.Name = "gardener.cloud--allow-to-runtime-apiserver"
 			Expect(p.Create(event.CreateEvent{Object: networkPolicy})).To(BeTrue())
 			Expect(p.Update(event.UpdateEvent{ObjectNew: networkPolicy})).To(BeTrue())
 			Expect(p.Delete(event.DeleteEvent{Object: networkPolicy})).To(BeTrue())
 			Expect(p.Generic(event.GenericEvent{Object: networkPolicy})).To(BeTrue())
 		})
 
-		It("should return false because the NetworkPolicy is not managed by this reconciler", func() {
-			networkPolicy.Name = "not-managed"
-			Expect(p.Create(event.CreateEvent{Object: networkPolicy})).To(BeFalse())
-			Expect(p.Update(event.UpdateEvent{ObjectNew: networkPolicy})).To(BeFalse())
-			Expect(p.Delete(event.DeleteEvent{Object: networkPolicy})).To(BeFalse())
-			Expect(p.Generic(event.GenericEvent{Object: networkPolicy})).To(BeFalse())
-		})
+		DescribeTable("should return false because the NetworkPolicy is not managed by this reconciler",
+			func(name string) {
+				networkPolicy.Name = name
+				Expect(p.Create(event.CreateEvent{Object: networkPolicy})).To(BeFalse())
+				Expect(p.Update(event.UpdateEvent{ObjectNew: networkPolicy})).To(BeFalse())
+				Expect(p.Delete(event.DeleteEvent{Object: networkPolicy})).To(BeFalse())
+				Expect(p.Generic(event.GenericEvent{Object: networkPolicy})).To(BeFalse())
+			},
+			Entry("unknown name", "not-managed"),
+			Entry("unprefixed name of a managed policy", "allow-to-runtime-apiserver"),
+			Entry("managed name with a different prefix", "gardener.cloud--seed--allow-to-runtime-apiserver"),
+		)
 	})
 
 	Describe("#MapToNamespaces", func() {

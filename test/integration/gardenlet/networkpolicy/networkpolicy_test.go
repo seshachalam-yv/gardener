@@ -5,7 +5,9 @@
 package networkpolicy_test
 
 import (
+	"fmt"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -24,6 +26,8 @@ import (
 	networkpolicyhelper "github.com/gardener/gardener/pkg/controller/networkpolicy/helper"
 	. "github.com/gardener/gardener/pkg/utils/test/matchers"
 )
+
+const prefix = "gardener.cloud--"
 
 var _ = Describe("NetworkPolicy controller tests", func() {
 	var (
@@ -201,15 +205,34 @@ var _ = Describe("NetworkPolicy controller tests", func() {
 				g.Expect(testClient.List(ctx, networkPolicyList, client.InNamespace(gardenNamespace.Name))).To(Succeed())
 				return networkPolicyList.Items
 			}).Should(ConsistOf(
-				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal("allow-to-runtime-apiserver")})}),
-				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal("allow-to-public-networks")})}),
-				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal("allow-to-private-networks")})}),
-				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal("allow-to-blocked-cidrs")})}),
-				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal("allow-to-dns")})}),
-				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal("deny-all")})}),
+				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal(prefix + "allow-to-runtime-apiserver")})}),
+				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal(prefix + "allow-to-public-networks")})}),
+				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal(prefix + "allow-to-private-networks")})}),
+				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal(prefix + "allow-to-blocked-cidrs")})}),
+				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal(prefix + "allow-to-dns")})}),
+				MatchFields(IgnoreExtras, Fields{"ObjectMeta": MatchFields(IgnoreExtras, Fields{"Name": Equal(prefix + "deny-all")})}),
 			))
 		})
 	})
+
+	createNetworkPolicy := func(namespace, name string, annotations map[string]string) *networkingv1.NetworkPolicy {
+		networkPolicy := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Annotations: annotations}}
+
+		By("Create network policy " + name)
+		Expect(testClient.Create(ctx, networkPolicy)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(testClient.Delete(ctx, networkPolicy))).To(Succeed())
+		})
+
+		return networkPolicy
+	}
+
+	// Unprefixed network policies do not trigger the controller, hence the namespace is updated instead.
+	triggerReconciliation := func(namespace *corev1.Namespace) {
+		patch := client.MergeFrom(namespace.DeepCopy())
+		metav1.SetMetaDataLabel(&namespace.ObjectMeta, "trigger", fmt.Sprint(time.Now().UnixNano()))
+		Expect(testClient.Patch(ctx, namespace, patch)).To(Succeed())
+	}
 
 	type testAttributes struct {
 		networkPolicyName             string
@@ -224,49 +247,51 @@ var _ = Describe("NetworkPolicy controller tests", func() {
 	}
 
 	defaultTests := func(attrs testAttributes) {
+		networkPolicyName := prefix + attrs.networkPolicyName
+
 		Context("reconciliation", func() {
 			It("should create the network policy in the correct namespaces", func() {
 				By("Wait for controller to create the network policy in expected namespaces")
 				Eventually(func(g Gomega) {
 					if attrs.inShootNamespaces {
 						networkPolicy := &networkingv1.NetworkPolicy{}
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: shootNamespace.Name, Name: attrs.networkPolicyName}, networkPolicy)).To(Succeed())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: shootNamespace.Name, Name: networkPolicyName}, networkPolicy)).To(Succeed())
 						g.Expect(networkPolicy.Spec).To(Equal(attrs.expectedNetworkPolicySpec(shootNamespace.Name)))
 					}
 
 					if attrs.inGardenNamespace {
 						networkPolicy := &networkingv1.NetworkPolicy{}
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: gardenNamespace.Name, Name: attrs.networkPolicyName}, networkPolicy)).To(Succeed())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: gardenNamespace.Name, Name: networkPolicyName}, networkPolicy)).To(Succeed())
 						g.Expect(networkPolicy.Spec).To(Equal(attrs.expectedNetworkPolicySpec(gardenNamespace.Name)))
 					}
 
 					if attrs.inIstioSystemNamespace {
 						networkPolicy := &networkingv1.NetworkPolicy{}
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioSystemNamespace.Name, Name: attrs.networkPolicyName}, networkPolicy)).To(Succeed())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioSystemNamespace.Name, Name: networkPolicyName}, networkPolicy)).To(Succeed())
 						g.Expect(networkPolicy.Spec).To(Equal(attrs.expectedNetworkPolicySpec(istioSystemNamespace.Name)))
 					}
 
 					if attrs.inIstioIngressNamespace {
 						networkPolicy := &networkingv1.NetworkPolicy{}
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioIngressNamespace.Name, Name: attrs.networkPolicyName}, networkPolicy)).To(Succeed())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioIngressNamespace.Name, Name: networkPolicyName}, networkPolicy)).To(Succeed())
 						g.Expect(networkPolicy.Spec).To(Equal(attrs.expectedNetworkPolicySpec(istioIngressNamespace.Name)))
 					}
 
 					if attrs.inIstioExposureClassNamespace {
 						networkPolicy := &networkingv1.NetworkPolicy{}
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioExposureClassNamespace.Name, Name: attrs.networkPolicyName}, networkPolicy)).To(Succeed())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioExposureClassNamespace.Name, Name: networkPolicyName}, networkPolicy)).To(Succeed())
 						g.Expect(networkPolicy.Spec).To(Equal(attrs.expectedNetworkPolicySpec(istioExposureClassNamespace.Name)))
 					}
 
 					if attrs.inExtensionNamespaces {
 						networkPolicy := &networkingv1.NetworkPolicy{}
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: extensionNamespace.Name, Name: attrs.networkPolicyName}, networkPolicy)).To(Succeed())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: extensionNamespace.Name, Name: networkPolicyName}, networkPolicy)).To(Succeed())
 						g.Expect(networkPolicy.Spec).To(Equal(attrs.expectedNetworkPolicySpec(extensionNamespace.Name)))
 					}
 
 					if attrs.inCustomNamespace {
 						networkPolicy := &networkingv1.NetworkPolicy{}
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: customNamespace.Name, Name: attrs.networkPolicyName}, networkPolicy)).To(Succeed())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: customNamespace.Name, Name: networkPolicyName}, networkPolicy)).To(Succeed())
 						g.Expect(networkPolicy.Spec).To(Equal(attrs.expectedNetworkPolicySpec(customNamespace.Name)))
 					}
 				}).Should(Succeed())
@@ -274,30 +299,30 @@ var _ = Describe("NetworkPolicy controller tests", func() {
 				By("Ensure controller does not create the network policy in unexpected namespaces")
 				Consistently(func(g Gomega) {
 					if !attrs.inShootNamespaces {
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: shootNamespace.Name, Name: attrs.networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: shootNamespace.Name, Name: networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
 					}
 
 					if !attrs.inGardenNamespace {
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: gardenNamespace.Name, Name: attrs.networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: gardenNamespace.Name, Name: networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
 					}
 
 					if !attrs.inIstioSystemNamespace {
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioSystemNamespace.Name, Name: attrs.networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioSystemNamespace.Name, Name: networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
 					}
 
 					if !attrs.inIstioIngressNamespace {
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioIngressNamespace.Name, Name: attrs.networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioIngressNamespace.Name, Name: networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
 					}
 
 					if !attrs.inIstioExposureClassNamespace {
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioExposureClassNamespace.Name, Name: attrs.networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: istioExposureClassNamespace.Name, Name: networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
 					}
 
 					if !attrs.inExtensionNamespaces {
-						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: extensionNamespace.Name, Name: attrs.networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
+						g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: extensionNamespace.Name, Name: networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
 					}
 
-					g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: fooNamespace.Name, Name: attrs.networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
+					g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: fooNamespace.Name, Name: networkPolicyName}, &networkingv1.NetworkPolicy{})).Should(BeNotFoundError())
 				}).Should(Succeed())
 			})
 		})
@@ -307,7 +332,7 @@ var _ = Describe("NetworkPolicy controller tests", func() {
 				networkPolicy := &networkingv1.NetworkPolicy{
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace: fooNamespace.Name,
-						Name:      attrs.networkPolicyName,
+						Name:      networkPolicyName,
 					},
 				}
 
@@ -325,6 +350,76 @@ var _ = Describe("NetworkPolicy controller tests", func() {
 				}).Should(BeNotFoundError())
 			})
 		})
+
+		Context("network policies not managed by the controller", func() {
+			It("should keep a user-created network policy with the unprefixed name in foo namespace", func() {
+				networkPolicy := createNetworkPolicy(fooNamespace.Name, attrs.networkPolicyName, nil)
+
+				By("Trigger reconciliation of foo namespace")
+				triggerReconciliation(fooNamespace)
+
+				By("Ensure controller does not delete the user-created network policy")
+				Consistently(func() error {
+					return testClient.Get(ctx, client.ObjectKeyFromObject(networkPolicy), networkPolicy)
+				}).Should(Succeed())
+			})
+
+			It("should keep a network policy with the prefixed name in foo namespace if it is managed by a ManagedResource", func() {
+				networkPolicy := createNetworkPolicy(fooNamespace.Name, networkPolicyName, map[string]string{"resources.gardener.cloud/origin": "foo"})
+
+				By("Ensure controller does not delete the network policy")
+				Consistently(func() error {
+					return testClient.Get(ctx, client.ObjectKeyFromObject(networkPolicy), networkPolicy)
+				}).Should(Succeed())
+			})
+		})
+
+		if attrs.inShootNamespaces {
+			Context("legacy network policies", func() {
+				It("should delete the legacy network policy if it is an exact copy of the prefixed one", func() {
+					By("Wait for the prefixed network policy")
+					replacement := &networkingv1.NetworkPolicy{}
+					Eventually(func() error {
+						return testClient.Get(ctx, client.ObjectKey{Namespace: shootNamespace.Name, Name: networkPolicyName}, replacement)
+					}).Should(Succeed())
+
+					By("Create legacy network policy as created by a previous Gardener version")
+					legacyNetworkPolicy := &networkingv1.NetworkPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Namespace:   shootNamespace.Name,
+							Name:        attrs.networkPolicyName,
+							Annotations: map[string]string{"gardener.cloud/description": replacement.Annotations["gardener.cloud/description"]},
+						},
+						Spec: replacement.Spec,
+					}
+					Expect(testClient.Create(ctx, legacyNetworkPolicy)).To(Succeed())
+					DeferCleanup(func() {
+						Expect(client.IgnoreNotFound(testClient.Delete(ctx, legacyNetworkPolicy))).To(Succeed())
+					})
+
+					By("Trigger reconciliation of shoot namespace")
+					triggerReconciliation(shootNamespace)
+
+					By("Wait for controller to delete the legacy network policy")
+					Eventually(func() error {
+						return testClient.Get(ctx, client.ObjectKeyFromObject(legacyNetworkPolicy), legacyNetworkPolicy)
+					}).Should(BeNotFoundError())
+					Expect(testClient.Get(ctx, client.ObjectKey{Namespace: shootNamespace.Name, Name: networkPolicyName}, &networkingv1.NetworkPolicy{})).To(Succeed())
+				})
+
+				It("should keep a user-created network policy with the unprefixed name and a description", func() {
+					networkPolicy := createNetworkPolicy(shootNamespace.Name, attrs.networkPolicyName, map[string]string{"gardener.cloud/description": "User policy"})
+
+					By("Trigger reconciliation of shoot namespace")
+					triggerReconciliation(shootNamespace)
+
+					By("Ensure controller does not delete the user-created network policy")
+					Consistently(func() error {
+						return testClient.Get(ctx, client.ObjectKeyFromObject(networkPolicy), networkPolicy)
+					}).Should(Succeed())
+				})
+			})
+		}
 	}
 
 	Describe("deny-all", func() {
@@ -549,7 +644,7 @@ var _ = Describe("NetworkPolicy controller tests", func() {
 	})
 
 	Context("updates", func() {
-		networkPolicyName := "allow-to-dns"
+		networkPolicyName := prefix + "allow-to-dns"
 
 		It("should reconcile the network policy when it is changed by a third party", func() {
 			By("Fetch network policy")
@@ -569,6 +664,30 @@ var _ = Describe("NetworkPolicy controller tests", func() {
 				g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: gardenNamespace.Name, Name: networkPolicyName}, networkPolicy)).To(Succeed())
 				return networkPolicy.Spec
 			}).Should(Equal(desiredSpec))
+		})
+
+		It("should not reconcile the network policy if it is managed by a ManagedResource", func() {
+			By("Fetch network policy")
+			networkPolicy := &networkingv1.NetworkPolicy{}
+			Eventually(func() error {
+				return testClient.Get(ctx, client.ObjectKey{Namespace: gardenNamespace.Name, Name: networkPolicyName}, networkPolicy)
+			}).Should(Succeed())
+
+			By("Mark network policy as managed by a ManagedResource and modify it")
+			patch := client.MergeFrom(networkPolicy.DeepCopy())
+			metav1.SetMetaDataAnnotation(&networkPolicy.ObjectMeta, "resources.gardener.cloud/origin", "foo")
+			networkPolicy.Spec.PodSelector.MatchLabels = map[string]string{"foo": "bar"}
+			Expect(testClient.Patch(ctx, networkPolicy, patch)).To(Succeed())
+			DeferCleanup(func() {
+				By("Hand network policy back to the controller")
+				Expect(testClient.Delete(ctx, networkPolicy)).To(Or(Succeed(), BeNotFoundError()))
+			})
+
+			By("Ensure controller does not overwrite the network policy")
+			Consistently(func(g Gomega) map[string]string {
+				g.Expect(testClient.Get(ctx, client.ObjectKeyFromObject(networkPolicy), networkPolicy)).To(Succeed())
+				return networkPolicy.Spec.PodSelector.MatchLabels
+			}).Should(Equal(map[string]string{"foo": "bar"}))
 		})
 
 		It("should not update the network policy if nothing changed", func() {
